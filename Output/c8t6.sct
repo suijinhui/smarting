@@ -1,0 +1,16 @@
+; *************************************************************
+; *** Scatter-Loading Description File for STM32F103C8T6 ***
+; *** Flash: 64KB (0x08000000~0x0800FFFF)                 ***
+; *** RAM:   20KB (0x20000000~0x20004FFF)                 ***
+; *************************************************************
+
+LR_IROM1 0x08000000 0x00010000  {    ; load region size_region (64KB)
+  ER_IROM1 0x08000000 0x00010000  {  ; load address = execution address
+   *.o (RESET, +First)
+   *(InRoot$$Sections)
+   .ANY (+RO)
+  }
+  RW_IRAM1 0x20000000 0x00005000  {  ; RW data (20KB)
+   .ANY (+RW +ZI)
+  }
+}
