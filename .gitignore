@@ -1,0 +1,46 @@
+# ===== Keil / STM32 编译产物（不纳入版本控制）=====
+Output/
+Listing/
+RTE/
+*.o
+*.obj
+*.axf
+*.hex
+*.bin
+*.crf
+*.d
+*.lnp
+*.sct
+*.map
+*.htm
+*.lst
+*.dep
+*.build_log.htm
+*.log
+
+# ===== Keil 工程本地状态文件 =====
+*.uvopt
+*.uvoptx
+*.uvgui.*
+*.uvguix.*
+*.uvproj.saved_uv4
+*.bak
+*.conflict.bak
+*.dbgconf
+JLink Regs CM3.txt
+JLinkSettings.ini
+keilkill.bat
+
+# ===== 编辑器 / 系统文件 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+Thumbs.db
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
