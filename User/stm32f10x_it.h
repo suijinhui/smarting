@@ -38,8 +38,6 @@ void RX_Buf_Write(uint8_t ch);
 
 /* 全局状态（在 stm32f10x_it.c 中定义） */
 extern volatile uint32_t g_sys_ms;
-extern volatile uint8_t  g_key1_led_state;
-extern volatile uint8_t  g_key2_beep_state;
 
 #ifdef __cplusplus
 }

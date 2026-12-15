@@ -12,9 +12,8 @@
 /* SysTick 1ms 时基计数，供主程序做精准 500ms 定时 */
 volatile uint32_t g_sys_ms = 0;
 
-/* 供 main.c 访问的按键状态（由中断翻转，主循环读取） */
-volatile uint8_t g_key1_led_state = 0;   /* 红灯按键状态：0 灭 / 1 亮 */
-volatile uint8_t g_key2_beep_state = 0;  /* 蜂鸣器按键状态：0 停 / 1 响 */
+/* 七色循环标志（main.c 定义）：按键介入时清 0，停止循环并交给按键控制 */
+extern volatile uint8_t g_cycle_mode;
 
 /******************************************************************************/
 /*            Cortex-M3 Processor Exceptions Handlers                         */
@@ -63,15 +62,16 @@ void EXTI0_IRQHandler(void)
 {
     if (EXTI_GetITStatus(EXTI_Line0) != RESET)
     {
-        g_key1_led_state ^= 1u;     /* 翻转：按一下亮、再按一下灭 */
+        g_cycle_mode = 0u;          /* 按键介入 -> 退出七色循环，避免 500ms 后被覆盖 */
 
-        if (g_key1_led_state != 0u)
+        /* 直接读当前输出电平翻转：与串口命令改过的灯状态保持一致 */
+        if (GPIO_ReadOutputDataBit(GPIOB, GPIO_Pin_5) == Bit_SET)  /* 当前为高=灭 */
         {
-            GPIO_ResetBits(GPIOB, GPIO_Pin_5);   /* 共阳低电平点亮 */
+            GPIO_ResetBits(GPIOB, GPIO_Pin_5);   /* 拉低点亮 */
         }
         else
         {
-            GPIO_SetBits(GPIOB, GPIO_Pin_5);     /* 熄灭 */
+            GPIO_SetBits(GPIOB, GPIO_Pin_5);     /* 拉高熄灭 */
         }
 
         EXTI_ClearITPendingBit(EXTI_Line0);      /* 清挂起位，避免重复进入中断 */
@@ -86,15 +86,14 @@ void EXTI15_10_IRQHandler(void)
 {
     if (EXTI_GetITStatus(EXTI_Line13) != RESET)
     {
-        g_key2_beep_state ^= 1u;     /* 翻转：按一下响、再按一下停 */
-
-        if (g_key2_beep_state != 0u)
+        /* 直接读当前输出电平翻转：与串口命令改过的蜂鸣器状态保持一致 */
+        if (GPIO_ReadOutputDataBit(GPIOA, GPIO_Pin_8) == Bit_SET)  /* 当前为高=响 */
         {
-            GPIO_SetBits(GPIOA, GPIO_Pin_8);     /* PA8 高电平 -> 响 */
+            GPIO_ResetBits(GPIOA, GPIO_Pin_8);   /* 拉低停响 */
         }
         else
         {
-            GPIO_ResetBits(GPIOA, GPIO_Pin_8);   /* 低电平 -> 停 */
+            GPIO_SetBits(GPIOA, GPIO_Pin_8);     /* 拉高发声 */
         }
 
         EXTI_ClearITPendingBit(EXTI_Line13);     /* 只清本线的挂起位 */
