@@ -28,9 +28,12 @@
 
 extern void TimingDelay_Decrement(void);
 
+<<<<<<< HEAD
 /* SysTick 1ms 时基计数，供主程序做精准 500ms 定时 */
 volatile uint32_t g_sys_ms = 0;
 
+=======
+>>>>>>> cd863565b4f1685b8cb3ad6007681f5990af92f2
 /** @addtogroup STM32F10x_StdPeriph_Template
   * @{
   */
@@ -141,7 +144,11 @@ void PendSV_Handler(void)
   */
 void SysTick_Handler(void)
 {
+<<<<<<< HEAD
     g_sys_ms++;   /* 每 1ms 自增一次 */
+=======
+
+>>>>>>> cd863565b4f1685b8cb3ad6007681f5990af92f2
 }
 
 
