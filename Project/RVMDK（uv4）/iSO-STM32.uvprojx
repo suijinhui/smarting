@@ -478,9 +478,9 @@
           <GroupName>USER</GroupName>
           <Files>
             <File>
-              <FileName>main.c</FileName>
+              <FileName>dht11_uart.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\..\User\main.c</FilePath>
+              <FilePath>..\..\User\dht11_uart.c</FilePath>
             </File>
             <File>
               <FileName>stm32f10x_it.c</FileName>

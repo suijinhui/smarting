@@ -1,0 +1,209 @@
+/**
+  ******************************************************************************
+  * @file    dht11.c
+  * @brief   DHT11 单总线驱动，STM32F103 标准外设库实现
+  *
+  * 硬件连接（野火指南者原理图 U16）：
+  *   DHT11 VDD -> 3V3, GND -> GND, DATA -> PE6（接口带 3V3 上拉）
+  *   如需改到其他引脚，只需修改下面 DHT11_GPIO_CLK / PORT / PIN 三个宏。
+  *
+  * 时序依据《DHT11温湿度传感器说明书_奥松电子.pdf》：
+  *   起始信号：主机拉低 18~30ms（本驱动用 20ms）
+  *   应答信号：传感器拉低 78~88us，再拉高 80~92us
+  *   数据位  ：先低 50~58us，再高 23~27us("0") 或 68~74us("1")
+  *   数据帧  ：5 字节（湿度高/低、温度高/低、校验和），高位先发
+  *   校验和  = 湿度高 + 湿度低 + 温度高 + 温度低
+  *   两次通信间隔 >= 2s，上电后需等待 2s 再读
+  ******************************************************************************
+  */
+
+#include "dht11.h"
+
+/*-------------------- 可按需修改的引脚映射 --------------------*/
+#define DHT11_GPIO_CLK          RCC_APB2Periph_GPIOE
+#define DHT11_GPIO_PORT         GPIOE
+#define DHT11_GPIO_PIN          GPIO_Pin_6
+
+/*-------------------- 基于 Cortex-M3 DWT 的精确延时 --------------------*/
+#define DWT_CONTROL             (*(volatile uint32_t *)0xE0001000u)
+#define DWT_CYCCNT              (*(volatile uint32_t *)0xE0001004u)
+#define DEMCR                   (*(volatile uint32_t *)0xE000EDFCu)
+#define DEMCR_TRCENA            (1UL << 24)
+#define DWT_CYCCNTENA           (1UL << 0)
+
+/* 静态函数前置声明 */
+static void  DHT11_DelayInit(void);
+static void  DHT11_DelayUs(uint32_t us);
+static void  DHT11_LineOutputLow(void);
+static void  DHT11_LineRelease(void);
+static uint8_t DHT11_LineRead(void);
+static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us);
+static uint8_t DHT11_ReadByte(void);
+
+/**
+  * @brief  使能 DWT 周期计数器，为 us 级延时提供时基
+  */
+static void DHT11_DelayInit(void)
+{
+    DEMCR |= DEMCR_TRCENA;
+    DWT_CYCCNT = 0u;
+    DWT_CONTROL |= DWT_CYCCNTENA;
+}
+
+/**
+  * @brief  微秒延时（SystemCoreClock=72MHz 时 1us=72 个周期）
+  */
+static void DHT11_DelayUs(uint32_t us)
+{
+    uint32_t start  = DWT_CYCCNT;
+    uint32_t cycles = us * (SystemCoreClock / 1000000u);
+    while ((uint32_t)(DWT_CYCCNT - start) < cycles)
+    {
+    }
+}
+
+/**
+  * @brief  把数据脚切换为开漏输出并拉低（主机发起通信）
+  */
+static void DHT11_LineOutputLow(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    gpio.GPIO_Pin   = DHT11_GPIO_PIN;
+    gpio.GPIO_Mode  = GPIO_Mode_Out_OD;         /* 开漏，符合单总线规范 */
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT11_GPIO_PORT, &gpio);
+    GPIO_ResetBits(DHT11_GPIO_PORT, DHT11_GPIO_PIN);
+}
+
+/**
+  * @brief  释放总线：切换为上拉输入，空闲保持高电平并读取传感器输出
+  */
+static void DHT11_LineRelease(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    gpio.GPIO_Pin   = DHT11_GPIO_PIN;
+    gpio.GPIO_Mode  = GPIO_Mode_IPU;            /* 内部上拉 + 板载 4.7k 上拉 */
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(DHT11_GPIO_PORT, &gpio);
+}
+
+static uint8_t DHT11_LineRead(void)
+{
+    return (GPIO_ReadInputDataBit(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == Bit_SET) ? 1u : 0u;
+}
+
+/**
+  * @brief  等待总线变为指定电平，超时返回 DHT11_ERR
+  * @param  level       : 期望电平 0/1
+  * @param  timeout_us  : 超时时间（us）
+  */
+static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us)
+{
+    uint32_t t = 0u;
+
+    while (DHT11_LineRead() != level)
+    {
+        DHT11_DelayUs(1u);
+        if (++t >= timeout_us)
+        {
+            return DHT11_ERR;
+        }
+    }
+    return DHT11_OK;
+}
+
+/**
+  * @brief  读取一个字节（高位先发）
+  */
+static uint8_t DHT11_ReadByte(void)
+{
+    uint8_t byte = 0u;
+    uint8_t i;
+
+    for (i = 0u; i < 8u; i++)
+    {
+        /* 每位以 50~58us 低电平开始，等待其变高 */
+        if (DHT11_WaitLevel(1u, 120u) == DHT11_ERR)
+        {
+            return 0u;
+        }
+
+        /* 上升沿后 30us 采样：
+         *   bit0 高电平仅 24us，此时已变低 -> 读到 0
+         *   bit1 高电平约 71us，此时仍为高 -> 读到 1
+         */
+        DHT11_DelayUs(30u);
+        byte <<= 1;
+        if (DHT11_LineRead() != 0u)
+        {
+            byte |= 0x01u;
+        }
+
+        /* 等待本位高电平结束，与下一位低电平对齐 */
+        if (DHT11_WaitLevel(0u, 120u) == DHT11_ERR)
+        {
+            return byte;
+        }
+    }
+    return byte;
+}
+
+/**
+  * @brief  初始化 DHT11 数据脚
+  */
+void DHT11_Init(void)
+{
+    RCC_APB2PeriphClockCmd(DHT11_GPIO_CLK, ENABLE);
+    DHT11_DelayInit();
+    DHT11_LineRelease();                /* 空闲状态保持高电平 */
+}
+
+/**
+  * @brief  读取一次 DHT11 温湿度
+  * @param  data : 输出结构体，不能为 NULL
+  * @retval DHT11_OK  : 读取且校验成功
+  *         DHT11_ERR : 无应答、超时或校验失败
+  */
+uint8_t DHT11_Read(DHT11_Data *data)
+{
+    uint8_t raw[5];
+    uint8_t i;
+
+    if (data == (DHT11_Data *)0)
+    {
+        return DHT11_ERR;
+    }
+
+    /* 1. 发送起始信号：拉低 20ms 后释放 */
+    DHT11_LineOutputLow();
+    DHT11_DelayUs(20000u);              /* Tbe: 18~30ms */
+    DHT11_LineRelease();
+    DHT11_DelayUs(30u);                 /* Tgo: 10~35us */
+
+    /* 2. 等待应答：低 83us -> 高 87us -> 进入第 1 位数据 */
+    if (DHT11_WaitLevel(0u, 100u)  == DHT11_ERR) { return DHT11_ERR; }
+    if (DHT11_WaitLevel(1u, 120u)  == DHT11_ERR) { return DHT11_ERR; }
+    if (DHT11_WaitLevel(0u, 150u)  == DHT11_ERR) { return DHT11_ERR; }
+
+    /* 3. 逐位读取 5 字节 */
+    for (i = 0u; i < 5u; i++)
+    {
+        raw[i] = DHT11_ReadByte();
+    }
+
+    /* 4. 校验：和字节必须等于前四字节之和 */
+    if ((uint8_t)(raw[0] + raw[1] + raw[2] + raw[3]) != raw[4])
+    {
+        return DHT11_ERR;
+    }
+
+    /* 5. 输出解析结果 */
+    data->hum_int  = raw[0];
+    data->hum_dec  = raw[1];
+    data->temp_int = raw[2];
+    data->temp_dec = raw[3];
+    data->checksum = raw[4];
+    return DHT11_OK;
+}

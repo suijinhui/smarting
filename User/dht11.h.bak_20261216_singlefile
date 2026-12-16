@@ -1,0 +1,36 @@
+/**
+  ******************************************************************************
+  * @file    dht11.h
+  * @brief   DHT11 单总线驱动（适配 STM32F103 标准外设库）
+  *
+  * 接口说明：
+  *   DHT11_Init()     初始化数据脚为空闲高电平（开漏/上拉输入）
+  *   DHT11_Read()     读取一次温湿度，返回 DHT11_OK / DHT11_ERR
+  *
+  * 数据格式：
+  *   hum_int/hum_dec  ：湿度整数/小数（%RH）
+  *   temp_int/temp_dec：温度整数/小数（℃），temp_dec 的 bit7=1 表示负温度
+  ******************************************************************************
+  */
+
+#ifndef __DHT11_H
+#define __DHT11_H
+
+#include "stm32f10x.h"
+
+#define DHT11_OK                1u      /* 读取并校验成功 */
+#define DHT11_ERR               0u      /* 无应答 / 超时 / 校验失败 */
+
+typedef struct
+{
+    uint8_t hum_int;
+    uint8_t hum_dec;
+    uint8_t temp_int;
+    uint8_t temp_dec;           /* bit7=1 表示负温度，bit6~0 为小数部分 */
+    uint8_t checksum;
+} DHT11_Data;
+
+void    DHT11_Init(void);
+uint8_t DHT11_Read(DHT11_Data *data);
+
+#endif /* __DHT11_H */
