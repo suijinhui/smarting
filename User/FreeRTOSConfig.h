@@ -47,7 +47,7 @@
 #define configSUPPORT_DYNAMIC_ALLOCATION        1
 
 /*-------------------- 内存（heap_4） --------------------*/
-#define configTOTAL_HEAP_SIZE                   ( ( size_t ) ( 12 * 1024 ) )
+#define configTOTAL_HEAP_SIZE                   ( ( size_t ) ( 20 * 1024 ) )
 #define configAPPLICATION_ALLOCATED_HEAP        0
 
 /*-------------------- 钩子与检查 --------------------*/

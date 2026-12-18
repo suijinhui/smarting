@@ -18,6 +18,12 @@
   *   功能3 K1/K2 按键    -> Task_KEY     ：EXTI 中断投递事件 + 任务内 20ms 消抖
   *   功能4 串口回显(char) -> Task_UART    ：USART1 收到一个 char 原样回发，并解析命令
   *   功能5 采样+串口上报 -> Task_SENSOR  ：DHT11 每 2s 采样一次并通过串口上报
+ *   新增   STemWin 屏幕   -> Task_GUI     ：ILI9341(FSMC) 点亮并显示温湿度 / 个人信息
+ *
+ * 屏幕功能（K1 切换）：
+ *   模式 0 ENV MONITOR ：实时温度 / 湿度（来自 Task_SENSOR 的最新读数）
+ *   模式 1 MY PROFILE  ：姓名 隋锦辉、班级 24应物2班、学号 249051191054
+ *   注意：K1 现在专用于切换屏幕模式；RGB 灯模式仍可用串口命令 '0'/'1'/'2' 切换
   *
   * 任务间通信：
   *   qKey       (队列)  EXTI 中断 -> Task_KEY     ，投递按键编号
@@ -48,6 +54,10 @@
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
+
+/* STemWin（V5.32，Keil CM3 OS 版） */
+#include "GUI.h"
+#include "GUIDRV_FlexColor.h"
 
 /*============================================================================*/
 /*                              硬件引脚映射                                  */
@@ -97,6 +107,23 @@
 #define DHT11_GPIO_PORT         GPIOE
 #define DHT11_GPIO_PIN          GPIO_Pin_6
 
+/*-------------------- ILI9341 液晶（FSMC NE1 + A16）--------------------*/
+/* 依据《野火_指南者原理图》：FSMC_D0~D15 / NE1=PD7 / A16=PD11 /
+ * NOE=PD4 / NWE=PD5 / LCD_RST=PE1 / LCD_BL=PD12（低电平点亮） */
+#define ILI9341_RST_PORT        GPIOE
+#define ILI9341_RST_PIN         GPIO_Pin_1
+#define ILI9341_BL_PORT         GPIOD
+#define ILI9341_BL_PIN          GPIO_Pin_12
+
+/* Bank1_NORSRAM1，A16 接 D/CX；16 位总线时 HADDR[17]=FSMC_A16 */
+#define ILI9341_CMD_ADDR        ((uint32_t)0x60000000u)   /* A16 = 0 -> 命令 */
+#define ILI9341_DATA_ADDR       ((uint32_t)0x60020000u)   /* A16 = 1 -> 数据 */
+#define ILI9341_CMD             (*(volatile uint16_t *)ILI9341_CMD_ADDR)
+#define ILI9341_RAM             (*(volatile uint16_t *)ILI9341_DATA_ADDR)
+
+#define ILI9341_XSIZE           240u    /* 竖屏 */
+#define ILI9341_YSIZE           320u
+
 /*============================================================================*/
 /*                                应用参数                                    */
 /*============================================================================*/
@@ -125,12 +152,14 @@
 #define PRIO_BEEP               3u
 #define PRIO_UART               2u
 #define PRIO_LED                2u
+#define PRIO_GUI                2u
 #define PRIO_SENSOR             1u
 
 #define STACK_LED               192u
 #define STACK_BEEP              192u
 #define STACK_KEY               256u
 #define STACK_UART              256u
+#define STACK_GUI               1024u   /* emWin 初始化调用链深，需要更大的栈 */
 #define STACK_SENSOR            384u
 
 /*============================================================================*/
@@ -154,6 +183,11 @@
 
 /* 传感器命令 */
 #define SENSOR_CMD_SAMPLE_NOW   1u
+
+/* 屏幕事件 */
+#define GUI_EVT_SWITCH          1u      /* K1 按下：切换显示模式 */
+#define GUI_EVT_DATA            2u      /* 传感器：新数据到达 */
+#define GUI_SCREEN_COUNT        2u      /* 0=温湿度, 1=个人信息 */
 
 /* DHT11 读取结果 */
 typedef enum
@@ -188,11 +222,16 @@ static QueueHandle_t     qUartRx     = NULL;   /* 串口接收队列 */
 static QueueHandle_t     qLedCmd     = NULL;   /* 灯模式命令队列 */
 static QueueHandle_t     qBeepCmd    = NULL;   /* 蜂鸣器命令队列 */
 static QueueHandle_t     qSensorCmd  = NULL;   /* 传感器命令队列 */
+static QueueHandle_t     qGuiEvt     = NULL;   /* 屏幕事件队列 */
 static SemaphoreHandle_t mUart       = NULL;   /* 串口发送互斥量 */
 
 /* 当前灯模式 / 蜂鸣器是否在响（分别由 Task_LED / Task_BEEP 唯一写入） */
 static volatile uint8_t  g_led_mode  = LED_MODE_CYCLE;
 static volatile uint8_t  g_beep_on   = 0u;
+
+/* DHT11 最新读数（由 Task_SENSOR 写入，Task_GUI 读取） */
+static DHT11_Data        g_latest;
+static volatile uint8_t  g_data_valid = 0u;
 
 /* 七色：红、绿、蓝、黄(R+G)、青(G+B)、品红(R+B)、白(R+G+B) */
 static const uint16_t s_color_table[COLOR_COUNT] =
@@ -639,6 +678,230 @@ static void Print_Reading(const DHT11_Data *data, DHT11_Status status)
 }
 
 /*============================================================================*/
+/*                    ILI9341 液晶驱动（FSMC 8080 并口）                       */
+/*============================================================================*/
+
+/* ILI9341 标准初始化 Gamma 表 */
+static const uint8_t s_gamma_p[15] =
+{
+    0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54,
+    0x4C, 0x18, 0x0D, 0x0B, 0x1F, 0x23, 0x0F
+};
+
+static const uint8_t s_gamma_n[15] =
+{
+    0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44,
+    0x51, 0x2F, 0x1F, 0x1F, 0x20, 0x24, 0x0F
+};
+
+static void ILI9341_WriteCmd(uint16_t cmd)
+{
+    ILI9341_CMD = cmd;
+}
+
+static void ILI9341_WriteData(uint16_t data)
+{
+    ILI9341_RAM = data;
+}
+
+static void ILI9341_WriteDataBuf(const uint8_t *buf, uint8_t len)
+{
+    uint8_t i;
+
+    for (i = 0u; i < len; i++)
+    {
+        ILI9341_WriteData(buf[i]);
+    }
+}
+
+/* FSMC 用到的 GPIO + FSMC 本身初始化 */
+static void ILI9341_FSMC_Init(void)
+{
+    GPIO_InitTypeDef             gpio;
+    FSMC_NORSRAMInitTypeDef      fsmc;
+    FSMC_NORSRAMTimingInitTypeDef timing;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOD | RCC_APB2Periph_GPIOE |
+                           RCC_APB2Periph_AFIO, ENABLE);
+    RCC_AHBPeriphClockCmd(RCC_AHBPeriph_FSMC, ENABLE);
+
+    /* FSMC 复用推挽：D0/D1=PD14/PD15, D2/D3=PD0/PD1, D13~D15=PD8~PD10,
+     * NOE=PD4, NWE=PD5, NE1=PD7, A16=PD11, D4~D12=PE7~PE15 */
+    gpio.GPIO_Mode  = GPIO_Mode_AF_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+
+    gpio.GPIO_Pin = GPIO_Pin_0  | GPIO_Pin_1  | GPIO_Pin_4  | GPIO_Pin_5  |
+                    GPIO_Pin_7  | GPIO_Pin_8  | GPIO_Pin_9  | GPIO_Pin_10 |
+                    GPIO_Pin_11 | GPIO_Pin_14 | GPIO_Pin_15;
+    GPIO_Init(GPIOD, &gpio);
+
+    gpio.GPIO_Pin = GPIO_Pin_7  | GPIO_Pin_8  | GPIO_Pin_9  | GPIO_Pin_10 |
+                    GPIO_Pin_11 | GPIO_Pin_12 | GPIO_Pin_13 | GPIO_Pin_14 |
+                    GPIO_Pin_15;
+    GPIO_Init(GPIOE, &gpio);
+
+    /* 复位与背光是普通推挽 IO */
+    gpio.GPIO_Mode = GPIO_Mode_Out_PP;
+    gpio.GPIO_Pin  = ILI9341_RST_PIN;
+    GPIO_Init(ILI9341_RST_PORT, &gpio);
+    gpio.GPIO_Pin  = ILI9341_BL_PIN;
+    GPIO_Init(ILI9341_BL_PORT, &gpio);
+
+    GPIO_SetBits(ILI9341_RST_PORT, ILI9341_RST_PIN);   /* 复位引脚空闲为高 */
+    GPIO_SetBits(ILI9341_BL_PORT,  ILI9341_BL_PIN);    /* 高电平 = 背光关 */
+
+    /* NOR/SRAM 模式 A，16 位数据宽度；DataSetupTime 取 8 个 HCLK，稳定可靠 */
+    timing.FSMC_AddressSetupTime      = 0x00;
+    timing.FSMC_AddressHoldTime       = 0x00;
+    timing.FSMC_DataSetupTime         = 0x08;
+    timing.FSMC_BusTurnAroundDuration = 0x00;
+    timing.FSMC_CLKDivision           = 0x00;
+    timing.FSMC_DataLatency           = 0x00;
+    timing.FSMC_AccessMode            = FSMC_AccessMode_A;
+
+    fsmc.FSMC_Bank                 = FSMC_Bank1_NORSRAM1;
+    fsmc.FSMC_DataAddressMux       = FSMC_DataAddressMux_Disable;
+    fsmc.FSMC_MemoryType           = FSMC_MemoryType_SRAM;
+    fsmc.FSMC_MemoryDataWidth      = FSMC_MemoryDataWidth_16b;
+    fsmc.FSMC_BurstAccessMode      = FSMC_BurstAccessMode_Disable;
+    fsmc.FSMC_AsynchronousWait     = FSMC_AsynchronousWait_Disable;
+    fsmc.FSMC_WaitSignalPolarity   = FSMC_WaitSignalPolarity_Low;
+    fsmc.FSMC_WrapMode             = FSMC_WrapMode_Disable;
+    fsmc.FSMC_WaitSignalActive     = FSMC_WaitSignalActive_BeforeWaitState;
+    fsmc.FSMC_WriteOperation       = FSMC_WriteOperation_Enable;
+    fsmc.FSMC_WaitSignal           = FSMC_WaitSignal_Disable;
+    fsmc.FSMC_ExtendedMode         = FSMC_ExtendedMode_Disable;
+    fsmc.FSMC_WriteBurst           = FSMC_WriteBurst_Disable;
+    fsmc.FSMC_ReadWriteTimingStruct = &timing;
+    fsmc.FSMC_WriteTimingStruct     = &timing;
+
+    FSMC_NORSRAMInit(&fsmc);
+    FSMC_NORSRAMCmd(FSMC_Bank1_NORSRAM1, ENABLE);
+}
+
+/* 液晶硬复位 + ILI9341 初始化序列（由 GUI_Init 间接调用） */
+static void ILI9341_Init(void)
+{
+    ILI9341_FSMC_Init();
+
+    GPIO_SetBits(ILI9341_RST_PORT, ILI9341_RST_PIN);
+    vTaskDelay(5u);
+    GPIO_ResetBits(ILI9341_RST_PORT, ILI9341_RST_PIN);   /* 低电平复位有效 */
+    vTaskDelay(20u);
+    GPIO_SetBits(ILI9341_RST_PORT, ILI9341_RST_PIN);
+    vTaskDelay(120u);
+
+    /* 电源控制 */
+    ILI9341_WriteCmd(0xCF); ILI9341_WriteData(0x00); ILI9341_WriteData(0x83); ILI9341_WriteData(0x30);
+    ILI9341_WriteCmd(0xED); ILI9341_WriteData(0x64); ILI9341_WriteData(0x03); ILI9341_WriteData(0x12); ILI9341_WriteData(0x81);
+    ILI9341_WriteCmd(0xE8); ILI9341_WriteData(0x85); ILI9341_WriteData(0x01); ILI9341_WriteData(0x00); ILI9341_WriteData(0x34); ILI9341_WriteData(0x03);
+    ILI9341_WriteCmd(0xCB); ILI9341_WriteData(0x20); ILI9341_WriteData(0x11); ILI9341_WriteData(0x13); ILI9341_WriteData(0x2E);
+    ILI9341_WriteCmd(0xF7); ILI9341_WriteData(0x20);
+    ILI9341_WriteCmd(0xEA); ILI9341_WriteData(0x00); ILI9341_WriteData(0x00);
+
+    ILI9341_WriteCmd(0xC0); ILI9341_WriteData(0x1B);              /* PWCTR1 */
+    ILI9341_WriteCmd(0xC1); ILI9341_WriteData(0x12);              /* PWCTR2 */
+    ILI9341_WriteCmd(0xC5); ILI9341_WriteData(0x26); ILI9341_WriteData(0x28);  /* VMCTR1 */
+    ILI9341_WriteCmd(0xC7); ILI9341_WriteData(0x57);              /* VMCTR2 */
+
+    ILI9341_WriteCmd(0x36); ILI9341_WriteData(0x48);              /* MADCTL：竖屏 + BGR */
+    ILI9341_WriteCmd(0x3A); ILI9341_WriteData(0x55);              /* 16bit / RGB565 */
+
+    ILI9341_WriteCmd(0xB1); ILI9341_WriteData(0x00); ILI9341_WriteData(0x1B);
+    ILI9341_WriteCmd(0xB6); ILI9341_WriteData(0x0A); ILI9341_WriteData(0x82); ILI9341_WriteData(0x27); ILI9341_WriteData(0x00);
+    ILI9341_WriteCmd(0xF2); ILI9341_WriteData(0x00);              /* 关闭 3Gamma */
+    ILI9341_WriteCmd(0x26); ILI9341_WriteData(0x01);              /* Gamma 曲线 1 */
+
+    ILI9341_WriteCmd(0xE0); ILI9341_WriteDataBuf(s_gamma_p, 15);
+    ILI9341_WriteCmd(0xE1); ILI9341_WriteDataBuf(s_gamma_n, 15);
+
+    ILI9341_WriteCmd(0x11);                    /* Sleep Out */
+    vTaskDelay(120u);
+    ILI9341_WriteCmd(0x29);                    /* Display On */
+    vTaskDelay(30u);
+
+    GPIO_ResetBits(ILI9341_BL_PORT, ILI9341_BL_PIN);   /* 低电平 -> 背光点亮 */
+}
+
+/*============================================================================*/
+/*                    STemWin 显示驱动对接（FlexColor）                        */
+/*============================================================================*/
+
+static void LcdWriteReg(U16 Data)
+{
+    ILI9341_CMD = Data;
+}
+
+static void LcdWriteData(U16 Data)
+{
+    ILI9341_RAM = Data;
+}
+
+static void LcdWriteDataMultiple(U16 *pData, int NumItems)
+{
+    while (NumItems--)
+    {
+        ILI9341_RAM = *pData++;
+    }
+}
+
+static void LcdReadDataMultiple(U16 *pData, int NumItems)
+{
+    /* ILI9341 读回的第一个数据是无效数据，交给 NumDummyReads=2 处理 */
+    while (NumItems--)
+    {
+        *pData++ = ILI9341_RAM;
+    }
+}
+
+/* 由 STemWin 库在 GUI_Init() 中调用 */
+void LCD_X_Config(void)
+{
+    GUI_DEVICE       *pDevice;
+    CONFIG_FLEXCOLOR  Config  = {0};
+    GUI_PORT_API      PortAPI = {0};
+
+    pDevice = GUI_DEVICE_CreateAndLink(GUIDRV_FLEXCOLOR, GUICC_565, 0, 0);
+
+    LCD_SetSizeEx(0, ILI9341_XSIZE, ILI9341_YSIZE);
+    LCD_SetVSizeEx(0, ILI9341_XSIZE, ILI9341_YSIZE);
+
+    Config.FirstCOM       = 0;
+    Config.FirstSEG       = 0;
+    Config.Orientation    = GUI_MIRROR_Y | GUI_MIRROR_X;  /* 野火例程的竖屏方向 */
+    Config.NumDummyReads  = 2;
+    GUIDRV_FlexColor_Config(pDevice, &Config);
+
+    PortAPI.pfWrite16_A0       = LcdWriteReg;
+    PortAPI.pfWrite16_A1       = LcdWriteData;
+    PortAPI.pfWriteM16_A1      = LcdWriteDataMultiple;
+    PortAPI.pfReadM16_A1       = LcdReadDataMultiple;
+    GUIDRV_FlexColor_SetFunc(pDevice, &PortAPI,
+                             GUIDRV_FLEXCOLOR_F66709,
+                             GUIDRV_FLEXCOLOR_M16C0B16);
+}
+
+int LCD_X_DisplayDriver(unsigned LayerIndex, unsigned Cmd, void *pData)
+{
+    int r = -1;
+
+    (void)LayerIndex;
+    (void)pData;
+
+    switch (Cmd)
+    {
+    case LCD_X_INITCONTROLLER:
+        ILI9341_Init();
+        r = 0;
+        break;
+
+    default:
+        break;
+    }
+    return r;
+}
+
+/*============================================================================*/
 /*                        功能1：七色闪烁状态（Task_LED）                      */
 /*============================================================================*/
 
@@ -767,7 +1030,7 @@ static void Task_BEEP(void *pvParameters)
 static void Task_KEY(void *pvParameters)
 {
     uint8_t key;
-    uint8_t next;
+    uint8_t evt;
     uint8_t cmd;
 
     (void)pvParameters;
@@ -794,13 +1057,11 @@ static void Task_KEY(void *pvParameters)
 
         if (key == KEY_ID_K1)
         {
-            /* K1：切换灯模式  灭 -> 单色 -> 七色循环 -> 灭 ... */
-            next = (uint8_t)((g_led_mode + 1u) % LED_MODE_COUNT);
-            xQueueSend(qLedCmd, &next, portMAX_DELAY);
-
-            if (next == LED_MODE_OFF)          { Log_Print("[K1] LED -> OFF\r\n"); }
-            else if (next == LED_MODE_SINGLE)  { Log_Print("[K1] LED -> SINGLE(RED)\r\n"); }
-            else                               { Log_Print("[K1] LED -> 7-COLOR CYCLE\r\n"); }
+            /* K1：切换屏幕显示模式（温湿度 <-> 个人信息）
+             * RGB 灯模式仍可用串口命令 '0'/'1'/'2' 切换 */
+            evt = GUI_EVT_SWITCH;
+            xQueueSend(qGuiEvt, &evt, portMAX_DELAY);
+            Log_Print("[K1] Switch screen mode\r\n");
         }
         else
         {
@@ -885,7 +1146,7 @@ static void Task_UART(void *pvParameters)
                           "4 : BEEP stop\r\n"
                           "5 : DHT11 sample now\r\n"
                           "h : print this help\r\n"
-                          "K1: switch LED mode   K2: start/stop SOS\r\n");
+                          "K1: switch screen     K2: start/stop SOS\r\n");
                 break;
 
             default:
@@ -923,7 +1184,129 @@ static void Task_SENSOR(void *pvParameters)
 
         status = DHT11_Read(&data);
         Print_Reading(&data, status);
+
+        /* 校验成功则更新全局读数，并通知 GUI 刷新温湿度页面 */
+        if (status == DHT11_OK)
+        {
+            taskENTER_CRITICAL();
+            g_latest      = data;
+            g_data_valid  = 1u;
+            taskEXIT_CRITICAL();
+
+            cmd = GUI_EVT_DATA;
+            xQueueSend(qGuiEvt, &cmd, 0u);   /* 队列满则丢弃，不影响采样 */
+        }
+
         last_sample = xTaskGetTickCount();
+    }
+}
+
+/*============================================================================*/
+/*                        新增：STemWin 屏幕显示任务                          */
+/*============================================================================*/
+
+/* 画一屏：screen=0 温湿度，screen=1 个人信息 */
+static void GUI_DrawScreen(uint8_t screen)
+{
+    DHT11_Data snapshot;
+    uint8_t    valid;
+    uint8_t    temp_dec;
+    uint8_t    hum_dec;
+
+    GUI_SetBkColor(GUI_BLACK);
+    GUI_Clear();
+
+    /* 标题 */
+    GUI_SetFont(&GUI_Font24_1);
+    GUI_SetColor(GUI_CYAN);
+    if (screen == 0u)
+    {
+        GUI_DispStringAt("ENV MONITOR", 20, 16);
+    }
+    else
+    {
+        GUI_DispStringAt("MY PROFILE", 20, 16);
+    }
+
+    GUI_SetColor(GUI_WHITE);
+    GUI_DrawHLine(52, 10, 220);
+
+    if (screen == 0u)
+    {
+        GUI_SetFont(&GUI_Font16_1);
+
+        taskENTER_CRITICAL();
+        valid = g_data_valid;
+        if (valid != 0u)
+        {
+            snapshot = g_latest;
+        }
+        taskEXIT_CRITICAL();
+
+        GUI_SetColor(GUI_WHITE);
+        GUI_DispStringAt("TEMP :", 20, 80);
+        GUI_DispStringAt("HUMI :", 20, 140);
+
+        if (valid == 0u)
+        {
+            GUI_SetColor(GUI_YELLOW);
+            GUI_DispStringAt("Waiting for sensor ...", 20, 210);
+        }
+        else
+        {
+            temp_dec = snapshot.temp_dec & 0x7Fu;   /* bit7 是符号位 */
+            hum_dec  = snapshot.hum_dec;
+
+            GUI_SetColor(GUI_RED);
+            GUI_DispDecAt(snapshot.temp_int, 100, 80, 2);
+            GUI_DispStringAt(".", 122, 80);
+            GUI_DispDecAt(temp_dec, 132, 80, 1);
+            GUI_DispStringAt(" C", 146, 80);
+
+            GUI_SetColor(GUI_GREEN);
+            GUI_DispDecAt(snapshot.hum_int, 100, 140, 2);
+            GUI_DispStringAt(".", 122, 140);
+            GUI_DispDecAt(hum_dec, 132, 140, 1);
+            GUI_DispStringAt(" %", 146, 140);
+        }
+    }
+    else
+    {
+        GUI_SetFont(&GUI_Font16_1);
+        GUI_SetColor(GUI_WHITE);
+        GUI_DispStringAt("NAME  : SUI JINHUI",   18, 80);
+        GUI_DispStringAt("CLASS : 24 YINGWU 2",  18, 120);
+        GUI_DispStringAt("ID    : 249051191054", 18, 160);
+        GUI_SetColor(GUI_YELLOW);
+        GUI_DispStringAt("STUDENT INFORMATION",  18, 220);
+    }
+
+    GUI_SetFont(&GUI_Font6x8);
+    GUI_SetColor(GUI_WHITE);
+    GUI_DispStringAt("K1: switch screen   K2: SOS   UART 115200", 10, 300);
+}
+
+static void Task_GUI(void *pvParameters)
+{
+    uint8_t evt;
+    uint8_t screen = 0u;    /* 上电显示温湿度页面 */
+
+    (void)pvParameters;
+
+    GUI_Init();             /* 内部调用 LCD_X_DisplayDriver -> ILI9341_Init() */
+    GUI_DrawScreen(screen);
+
+    for (;;)
+    {
+        if (xQueueReceive(qGuiEvt, &evt, portMAX_DELAY) == pdTRUE)
+        {
+            if (evt == GUI_EVT_SWITCH)
+            {
+                screen = (uint8_t)((screen + 1u) % GUI_SCREEN_COUNT);
+            }
+            /* 收到切换事件或新采样数据都重画当前页 */
+            GUI_DrawScreen(screen);
+        }
     }
 }
 
@@ -1001,6 +1384,10 @@ void vApplicationMallocFailedHook(void)
 
 int main(void)
 {
+    /* STemWin 库在 GUI_Init() 内部要读 CRC 模块做校验，必须先开 CRC 时钟，
+     * 否则 GUI_Init() 会卡死在库内部，LCD 永远点不亮（屏幕全黑） */
+    RCC_AHBPeriphClockCmd(RCC_AHBPeriph_CRC, ENABLE);
+
     /* FreeRTOS 要求全部 4 位都用作抢占优先级 */
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_4);
 
@@ -1017,30 +1404,34 @@ int main(void)
     qLedCmd    = xQueueCreate(4u,  sizeof(uint8_t));
     qBeepCmd   = xQueueCreate(4u,  sizeof(uint8_t));
     qSensorCmd = xQueueCreate(4u,  sizeof(uint8_t));
+    qGuiEvt    = xQueueCreate(8u,  sizeof(uint8_t));
     mUart      = xSemaphoreCreateMutex();
 
     if ((qKey == NULL) || (qUartRx == NULL) || (qLedCmd == NULL) ||
-        (qBeepCmd == NULL) || (qSensorCmd == NULL) || (mUart == NULL))
+        (qBeepCmd == NULL) || (qSensorCmd == NULL) || (qGuiEvt == NULL) ||
+        (mUart == NULL))
     {
         while (1)
         {
         }
     }
 
-    /* 创建五个任务 */
+    /* 创建六个任务（原五个功能 + 屏幕显示） */
     xTaskCreate(Task_LED,    "LED",    STACK_LED,    NULL, PRIO_LED,    NULL);
     xTaskCreate(Task_BEEP,   "BEEP",   STACK_BEEP,   NULL, PRIO_BEEP,   NULL);
     xTaskCreate(Task_KEY,    "KEY",    STACK_KEY,    NULL, PRIO_KEY,    NULL);
     xTaskCreate(Task_UART,   "UART",   STACK_UART,   NULL, PRIO_UART,   NULL);
     xTaskCreate(Task_SENSOR, "SENSOR", STACK_SENSOR, NULL, PRIO_SENSOR, NULL);
+    xTaskCreate(Task_GUI,    "GUI",    STACK_GUI,    NULL, PRIO_GUI,    NULL);
 
     /* 启动横幅（此时调度器未启动，直接发送即可） */
     USART1_Puts("\r\n========================================\r\n");
-    USART1_Puts("  FreeRTOS v9.0.0  STM32F103ZE  5-Functions\r\n");
+    USART1_Puts("  FreeRTOS v9.0.0  5-Functions + STemWin LCD\r\n");
     USART1_Puts("  UART: USART1 115200-8-N-1 (PA9/PA10)\r\n");
     USART1_Puts("  LED : PB5/PB0/PB1   BEEP: PA8\r\n");
-    USART1_Puts("  K1  : PA0           K2  : PC13\r\n");
-    USART1_Puts("  DHT11: PE6         send 'h' for help\r\n");
+    USART1_Puts("  K1  : switch screen      K2: SOS toggle\r\n");
+    USART1_Puts("  LCD : ILI9341 240x320    DHT11: PE6\r\n");
+    USART1_Puts("  send 'h' for help\r\n");
     USART1_Puts("========================================\r\n");
 
     vTaskStartScheduler();
