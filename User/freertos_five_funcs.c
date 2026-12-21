@@ -155,6 +155,42 @@
 #define TP_ADC_Y_MIN            140u
 #define TP_ADC_Y_MAX            3900u
 
+/*-------------------- MPU6050 IMU（软件 I2C）--------------------*/
+/* PB6=SCL / PB7=SDA，与板上 EEPROM(0x50) 共线不冲突，MPU 地址 0x68（AD0 接地） */
+#define MPU_I2C_CLK             RCC_APB2Periph_GPIOB
+#define MPU_I2C_PORT            GPIOB
+#define MPU_I2C_SCL_PIN         GPIO_Pin_6
+#define MPU_I2C_SDA_PIN         GPIO_Pin_7
+
+#define MPU_ADDR                0x68u
+#define MPU_REG_PWR_MGMT_1      0x6Bu
+#define MPU_REG_SMPLRT_DIV      0x19u
+#define MPU_REG_CONFIG          0x1Au
+#define MPU_REG_ACCEL_CONFIG    0x1Cu
+#define MPU_REG_ACCEL_XOUT_H    0x3Bu
+#define MPU_REG_WHO_AM_I        0x75u
+
+/* 开漏输出配合模块上拉 */
+#define SCL_HIGH()              GPIO_SetBits(MPU_I2C_PORT,   MPU_I2C_SCL_PIN)
+#define SCL_LOW()               GPIO_ResetBits(MPU_I2C_PORT, MPU_I2C_SCL_PIN)
+#define SDA_HIGH()              GPIO_SetBits(MPU_I2C_PORT,   MPU_I2C_SDA_PIN)
+#define SDA_LOW()               GPIO_ResetBits(MPU_I2C_PORT, MPU_I2C_SDA_PIN)
+#define SDA_READ()              GPIO_ReadInputDataBit(MPU_I2C_PORT, MPU_I2C_SDA_PIN)
+
+/*-------------------- 计步参数（中值滤波 + 峰峰值检测）--------------------*/
+/* ±2g 量程下 1g = 16384 LSB */
+#define PEDO_1G_LSB             16384u
+#define PEDO_SAMPLE_MS          20u                    /* 采样周期 50Hz */
+/* 5 点中值滤波：滤掉软件 I2C 偶发野值尖峰（乱跳主因之一） */
+#define PEDO_MEDIAN_N           5u
+/* 峰峰值阈值 0.6g：窗口内加速度模长 max-min 超过它才算一次晃动。
+ * 静止时中值滤波后波动 <0.1g，绝不会触发；重力基线偏置被自然抵消 */
+#define PEDO_MOTION_LSB         ((PEDO_1G_LSB * 6u) / 10u)
+/* 野值剔除：模长超出 [0.25g, 4g] 视为读错，直接丢弃 */
+#define PEDO_MAG_MIN            (PEDO_1G_LSB / 4u)
+#define PEDO_MAG_MAX            (PEDO_1G_LSB * 4u)
+#define PEDO_COOLDOWN_MS        900u                  /* 计一步后的冷却时间，期间不重复计 */
+
 /*============================================================================*/
 /*                                应用参数                                    */
 /*============================================================================*/
@@ -185,6 +221,7 @@
 #define PRIO_LED                2u
 #define PRIO_GUI                2u
 #define PRIO_SENSOR             1u
+#define PRIO_PEDO               1u
 
 #define STACK_LED               192u
 #define STACK_BEEP              192u
@@ -192,6 +229,7 @@
 #define STACK_UART              256u
 #define STACK_GUI               1024u   /* emWin 初始化调用链深，需要更大的栈 */
 #define STACK_SENSOR            384u
+#define STACK_PEDO              256u
 
 /*============================================================================*/
 /*                                数据类型                                    */
@@ -216,9 +254,10 @@
 #define SENSOR_CMD_SAMPLE_NOW   1u
 
 /* 屏幕事件 */
-#define GUI_EVT_SWITCH          1u      /* K1 按下：切换显示模式 */
+#define GUI_EVT_SWITCH          1u      /* K1/触摸：切换显示页面 */
 #define GUI_EVT_DATA            2u      /* 传感器：新数据到达 */
-#define GUI_SCREEN_COUNT        2u      /* 0=温湿度, 1=个人信息 */
+#define GUI_EVT_STEP            3u      /* 计步：步数更新 */
+#define GUI_SCREEN_COUNT        3u      /* 0=温湿度, 1=个人信息, 2=步数 */
 
 /* DHT11 读取结果 */
 typedef enum
@@ -263,6 +302,11 @@ static volatile uint8_t  g_beep_on   = 0u;
 /* DHT11 最新读数（由 Task_SENSOR 写入，Task_GUI 读取） */
 static DHT11_Data        g_latest;
 static volatile uint8_t  g_data_valid = 0u;
+
+/* 步数（由 Task_PEDO 唯一写入，Task_GUI / 串口读取） */
+static volatile uint32_t g_steps = 0u;
+static volatile uint8_t  g_mpu_ok    = 0u;    /* MPU6050 在线标志（诊断用） */
+static volatile uint32_t g_acc_x100  = 100u;  /* 实时合加速度模长，单位 0.01g，静止约 100 */
 
 /* 七色：红、绿、蓝、黄(R+G)、青(G+B)、品红(R+B)、白(R+G+B) */
 static const uint16_t s_color_table[COLOR_COUNT] =
@@ -1302,7 +1346,8 @@ static void Task_UART(void *pvParameters)
                           "4 : BEEP stop\r\n"
                           "5 : DHT11 sample now\r\n"
                           "h : print this help\r\n"
-                          "K1: switch screen     K2: start/stop SOS\r\n");
+                          "K1: cycle 3 pages    K2: start/stop SOS\r\n"
+                          "TAP anywhere on screen to switch page\r\n");
                 break;
 
             default:
@@ -1358,88 +1403,666 @@ static void Task_SENSOR(void *pvParameters)
 }
 
 /*============================================================================*/
-/*                        新增：STemWin 屏幕显示任务                          */
+/*                新增功能6：MPU6050 计步（Task_PEDO）                          */
+/*  软件 I2C(PB6/PB7) 读加速度 -> 模长峰值检测 + 静默重武装                     */
+/*  保证"晃一下只计一步"：触发一次后锁定，直到持续安静 200ms 才允许再触发        */
 /*============================================================================*/
 
-/* 画一屏：screen=0 温湿度，screen=1 个人信息 */
+/* 软件 I2C 引脚初始化（开漏输出，靠模块上的上拉电阻） */
+static void MPU_I2C_GPIO_Init(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    RCC_APB2PeriphClockCmd(MPU_I2C_CLK, ENABLE);
+
+    GPIO_SetBits(MPU_I2C_PORT, MPU_I2C_SCL_PIN | MPU_I2C_SDA_PIN);  /* 先释放总线 */
+
+    gpio.GPIO_Pin   = MPU_I2C_SCL_PIN | MPU_I2C_SDA_PIN;
+    gpio.GPIO_Mode  = GPIO_Mode_Out_OD;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(MPU_I2C_PORT, &gpio);
+}
+
+static void I2C_Stop(void);      /* 前向声明：BusRecovery 末尾发 STOP 用 */
+
+/* 总线恢复：若 SDA 被从机拉死（上电/复位期间残留），发最多 9 个 SCL 脉冲释放 */
+static void I2C_BusRecovery(void)
+{
+    uint8_t i;
+
+    SDA_HIGH();
+    SCL_HIGH();
+    Delay_Us(2u);
+    if (SDA_READ() == Bit_RESET)
+    {
+        for (i = 0u; i < 9u; i++)
+        {
+            SCL_LOW();
+            Delay_Us(2u);
+            SCL_HIGH();
+            Delay_Us(2u);
+            if (SDA_READ() != Bit_RESET) { break; }
+        }
+    }
+    I2C_Stop();
+}
+
+/* 32 位整数平方根（牛顿法逐位逼近），用于把模长平方换算成 g 值 */
+static uint32_t Isqrt32(uint32_t x)
+{
+    uint32_t res = 0u;
+    uint32_t bit = 1u << 30;
+
+    while (bit > x)
+    {
+        bit >>= 2;
+    }
+    while (bit != 0u)
+    {
+        if (x >= (res + bit))
+        {
+            x -= (res + bit);
+            res = (res >> 1) + bit;
+        }
+        else
+        {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
+/* 5 点中值滤波：对一组样本排序取中间值，滤掉孤立野值尖峰 */
+static uint32_t Median5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e)
+{
+    uint32_t v[PEDO_MEDIAN_N] = {a, b, c, d, e};
+    uint8_t  i, j;
+    uint32_t t;
+
+    for (i = 0u; i < (PEDO_MEDIAN_N - 1u); i++)
+    {
+        for (j = (uint8_t)(i + 1u); j < PEDO_MEDIAN_N; j++)
+        {
+            if (v[i] > v[j])
+            {
+                t = v[i]; v[i] = v[j]; v[j] = t;
+            }
+        }
+    }
+    return v[PEDO_MEDIAN_N / 2u];
+}
+
+static void I2C_Start(void)
+{
+    SDA_HIGH();
+    SCL_HIGH();
+    Delay_Us(2u);
+    SDA_LOW();        /* SCL 高时 SDA 下降沿 = START */
+    Delay_Us(2u);
+    SCL_LOW();
+}
+
+static void I2C_Stop(void)
+{
+    SDA_LOW();
+    SCL_HIGH();
+    Delay_Us(2u);
+    SDA_HIGH();       /* SCL 高时 SDA 上升沿 = STOP */
+    Delay_Us(2u);
+}
+
+/* 返回 0 = ACK，1 = NAK */
+static uint8_t I2C_WaitAck(void)
+{
+    uint8_t nak;
+
+    SDA_HIGH();       /* 释放 SDA，让从机驱动 */
+    Delay_Us(2u);
+    SCL_HIGH();
+    Delay_Us(2u);
+    nak = (SDA_READ() != Bit_RESET) ? 1u : 0u;
+    SCL_LOW();
+    Delay_Us(2u);
+    return nak;
+}
+
+static void I2C_SendByte(uint8_t b)
+{
+    uint8_t i;
+
+    for (i = 0u; i < 8u; i++)
+    {
+        if ((b & 0x80u) != 0u) { SDA_HIGH(); }
+        else                   { SDA_LOW();  }
+        Delay_Us(2u);
+        SCL_HIGH();
+        Delay_Us(2u);
+        SCL_LOW();
+        Delay_Us(2u);
+        b <<= 1;
+    }
+}
+
+static uint8_t I2C_ReadByte(void)
+{
+    uint8_t i;
+    uint8_t b = 0u;
+
+    SDA_HIGH();       /* 释放 SDA */
+    for (i = 0u; i < 8u; i++)
+    {
+        SCL_HIGH();
+        Delay_Us(2u);
+        b <<= 1;
+        if (SDA_READ() != Bit_RESET) { b |= 1u; }
+        SCL_LOW();
+        Delay_Us(2u);
+    }
+    return b;
+}
+
+static void I2C_SendAck(void)
+{
+    SDA_LOW();        /* 主机拉低 = ACK */
+    Delay_Us(2u);
+    SCL_HIGH();
+    Delay_Us(2u);
+    SCL_LOW();
+    SDA_HIGH();
+    Delay_Us(2u);
+}
+
+static void I2C_SendNak(void)
+{
+    SDA_HIGH();       /* 释放 = NAK */
+    Delay_Us(2u);
+    SCL_HIGH();
+    Delay_Us(2u);
+    SCL_LOW();
+    Delay_Us(2u);
+}
+
+/* 写单个寄存器。返回 0 成功 */
+static int MPU_WriteReg(uint8_t reg, uint8_t val)
+{
+    I2C_Start();
+    I2C_SendByte((uint8_t)(MPU_ADDR << 1) | 0u);      /* 器件地址 + 写 */
+    if (I2C_WaitAck() != 0u) { I2C_Stop(); return -1; }
+    I2C_SendByte(reg);
+    if (I2C_WaitAck() != 0u) { I2C_Stop(); return -1; }
+    I2C_SendByte(val);
+    if (I2C_WaitAck() != 0u) { I2C_Stop(); return -1; }
+    I2C_Stop();
+    return 0;
+}
+
+/* 从 reg 起连读 len 字节（Repeated Start）。返回 0 成功 */
+static int MPU_ReadRegs(uint8_t reg, uint8_t len, uint8_t *buf)
+{
+    uint8_t i;
+
+    I2C_Start();
+    I2C_SendByte((uint8_t)(MPU_ADDR << 1) | 0u);      /* 器件地址 + 写 */
+    if (I2C_WaitAck() != 0u) { I2C_Stop(); return -1; }
+    I2C_SendByte(reg);
+    if (I2C_WaitAck() != 0u) { I2C_Stop(); return -1; }
+
+    I2C_Start();                                      /* Repeated Start */
+    I2C_SendByte((uint8_t)(MPU_ADDR << 1) | 1u);      /* 器件地址 + 读 */
+    if (I2C_WaitAck() != 0u) { I2C_Stop(); return -1; }
+
+    for (i = 0u; i < len; i++)
+    {
+        buf[i] = I2C_ReadByte();
+        if (i < (uint8_t)(len - 1u)) { I2C_SendAck(); }
+        else                         { I2C_SendNak(); }
+    }
+    I2C_Stop();
+    return 0;
+}
+
+/* 初始化 MPU6050。返回 0 成功（必须在任务上下文调用，内部有 vTaskDelay） */
+static int MPU_Init(void)
+{
+    uint8_t id = 0u;
+
+    if (MPU_ReadRegs(MPU_REG_WHO_AM_I, 1u, &id) != 0) { return -1; }
+    if (id != 0x68u) { return -1; }                   /* MPU6050 WHO_AM_I 固定 0x68 */
+
+    MPU_WriteReg(MPU_REG_PWR_MGMT_1, 0x80u);          /* 芯片复位 */
+    vTaskDelay(pdMS_TO_TICKS(100u));
+    MPU_WriteReg(MPU_REG_PWR_MGMT_1, 0x01u);          /* 唤醒，时钟=X 轴陀螺 PLL */
+    vTaskDelay(pdMS_TO_TICKS(10u));
+    MPU_WriteReg(MPU_REG_SMPLRT_DIV, 0x07u);          /* 1kHz/8 = 125Hz 内部采样 */
+    MPU_WriteReg(MPU_REG_CONFIG,     0x03u);          /* DLPF 44Hz，滤高频抖动 */
+    MPU_WriteReg(MPU_REG_ACCEL_CONFIG, 0x00u);        /* ±2g：1g=16384LSB，与计步宏匹配 */
+    return 0;
+}
+
+/* 读三轴加速度原始值。返回 0 成功 */
+static int MPU_ReadAccel(int16_t *ax, int16_t *ay, int16_t *az)
+{
+    uint8_t raw[6];
+
+    if (MPU_ReadRegs(MPU_REG_ACCEL_XOUT_H, 6u, raw) != 0) { return -1; }
+
+    *ax = (int16_t)(((uint16_t)raw[0] << 8) | raw[1]);
+    *ay = (int16_t)(((uint16_t)raw[2] << 8) | raw[3]);
+    *az = (int16_t)(((uint16_t)raw[4] << 8) | raw[5]);
+    return 0;
+}
+
+static void Task_PEDO(void *pvParameters)
+{
+    int16_t     ax, ay, az;
+    uint32_t    sum, mag;
+    uint32_t    mag_buf[PEDO_MEDIAN_N];   /* 中值滤波滑窗 */
+    uint8_t     buf_idx;
+    uint8_t     buf_filled;
+    uint32_t    mag_filt;                 /* 滤波后的模长 */
+    uint32_t    win_max, win_min;         /* 当前检测窗口的模长极值 */
+    TickType_t  last_step;
+    uint8_t     evt;
+    uint8_t     retry;
+    uint8_t     i;
+
+    (void)pvParameters;
+
+    MPU_I2C_GPIO_Init();
+
+    /* 上电时序防御：MPU6050 就绪可能慢于 MCU，失败重试 5 次（共约 1s） */
+    for (retry = 0u; retry < 5u; retry++)
+    {
+        I2C_BusRecovery();
+        if (MPU_Init() == 0)
+        {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200u));
+    }
+
+    if (retry >= 5u)
+    {
+        g_mpu_ok = 0u;
+        Log_Print("[MPU6050] NOT found on PB6/PB7, pedometer disabled\r\n"
+                  "          check wiring: SCL->PB6  SDA->PB7  VCC->3.3V\r\n");
+        vTaskDelete(NULL);   /* 无传感器时删除自身，其他功能照常 */
+    }
+
+    g_mpu_ok   = 1u;
+    last_step  = xTaskGetTickCount();
+    buf_idx    = 0u;
+    buf_filled = 0u;
+    win_max    = 0u;
+    win_min    = 0xFFFFFFFFu;
+    for (i = 0u; i < PEDO_MEDIAN_N; i++) { mag_buf[i] = PEDO_1G_LSB; }
+    Log_Print("[MPU6050] OK, shake the board to count steps\r\n");
+
+    for (;;)
+    {
+        vTaskDelay(pdMS_TO_TICKS(PEDO_SAMPLE_MS));
+
+        if (MPU_ReadAccel(&ax, &ay, &az) != 0)
+        {
+            continue;        /* 读失败（如总线瞬时被拉住）则跳过本拍 */
+        }
+
+        sum = (uint32_t)(ax * ax) + (uint32_t)(ay * ay) + (uint32_t)(az * az);
+        mag = Isqrt32(sum);
+
+        /* 第一步：野值剔除。I2C 偶发读错会得到离谱模长，直接丢弃，不参与后续计算 */
+        if ((mag < PEDO_MAG_MIN) || (mag > PEDO_MAG_MAX))
+        {
+            continue;
+        }
+
+        /* 第二步：5 点中值滤波。手持微动/单点噪声尖峰在这里被抹平 */
+        mag_buf[buf_idx] = mag;
+        buf_idx = (uint8_t)((buf_idx + 1u) % PEDO_MEDIAN_N);
+        if (buf_filled < PEDO_MEDIAN_N) { buf_filled++; }
+        mag_filt = Median5(mag_buf[0], mag_buf[1], mag_buf[2], mag_buf[3], mag_buf[4]);
+
+        /* 实时模长（单位 0.01g），供步数页诊断/强度条显示 —— 比原始值稳定得多 */
+        g_acc_x100 = (uint32_t)(mag_filt * 100u / PEDO_1G_LSB);
+
+        /* 第三步：峰峰值检测。
+         * 统计一个检测窗口内滤波模长的 max-min：
+         *   静止时波动 <0.1g，峰峰值远小于 0.6g 阈值 -> 绝不计步
+         *   晃动时模长剧烈起伏，峰峰值迅速超过阈值 -> 记一次晃动
+         * 计步后重置窗口并进入冷却，冷却期内不再累计，保证"晃一下只加一步" */
+        if (mag_filt > win_max) { win_max = mag_filt; }
+        if (mag_filt < win_min) { win_min = mag_filt; }
+
+        if ((buf_filled >= PEDO_MEDIAN_N) &&
+            ((win_max - win_min) > PEDO_MOTION_LSB) &&
+            ((TickType_t)(xTaskGetTickCount() - last_step) >= pdMS_TO_TICKS(PEDO_COOLDOWN_MS)))
+        {
+            g_steps++;                       /* 一次晃动 = 一步 */
+            last_step = xTaskGetTickCount();
+            win_max   = mag_filt;            /* 以当前值为基准重开窗口 */
+            win_min   = mag_filt;
+
+            /* 通知屏幕刷新（若正显示步数页） */
+            evt = GUI_EVT_STEP;
+            xQueueSend(qGuiEvt, &evt, 0u);
+
+            /* 串口同步上报 */
+            xSemaphoreTake(mUart, portMAX_DELAY);
+            USART1_Puts("[PEDO] steps: ");
+            USART1_PrintUint(g_steps);
+            USART1_Puts("\r\n");
+            xSemaphoreGive(mUart);
+        }
+    }
+}
+
+
+
+/*============================================================================*/
+/*                        STemWin 屏幕显示（Task_GUI）                         */
+/*         screen=0 温湿度 / 1 个人信息 / 2 步数，点击屏幕任意位置依次切换       */
+/*============================================================================*/
+
+/* 刷新步数页动态区：大数字 + 活动强度条 + 状态灯 + 加速度 */
+/* 科技感分段仪表条：level/max 比例点亮 segs 格 */
+static void GUI_DrawBar(int x0, int y0, int x1, int y1,
+                        uint32_t level, uint32_t max, GUI_COLOR col)
+{
+    int      i;
+    const int segs = 20;
+    int      segw = (x1 - x0) / segs;
+    uint32_t lit  = (level * segs) / max;
+    if (lit > (uint32_t)segs) { lit = (uint32_t)segs; }
+
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_FillRect(x0, y0, x1, y1);
+    for (i = 0; i < segs; i++)
+    {
+        GUI_SetColor(((uint32_t)i < lit) ? col : GUI_BLACK);
+        GUI_FillRect(x0 + i * segw + 1, y0 + 2, x0 + (i + 1) * segw - 1, y1 - 2);
+    }
+}
+
+/* 步数页动态区：大数字 + 活动强度条 + 状态灯 + 加速度 */
+static void GUI_UpdateSteps(void)
+{
+    uint32_t acc = g_acc_x100;
+    uint32_t level;
+    int      i;
+
+    /* === 大号步数（暗绿发光底 + 霓虹绿主体） === */
+    GUI_SetFont(&GUI_Font32B_1);
+    GUI_SetBkColor(GUI_BLACK);
+    GUI_ClearRect(24, 80, 216, 132);
+    GUI_SetColor(0x006000u);
+    GUI_DispDecAt((int)g_steps, 74, 83, 5);     /* 发光偏移 */
+    GUI_SetColor(GUI_GREEN);
+    GUI_DispDecAt((int)g_steps, 72, 81, 5);     /* 主体 */
+
+    /* === 活动强度条 10 格：|ACC-1g| 越大越亮 === */
+    if (acc > 100u) { level = acc - 100u; }
+    else            { level = (100u > acc) ? (100u - acc) : 0u; }
+    level /= 15u;                                 /* 每 0.15g 一格 */
+    if (level > 10u) { level = 10u; }
+
+    GUI_ClearRect(24, 150, 216, 170);
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_FillRect(26, 152, 214, 168);
+    for (i = 0; i < 10; i++)
+    {
+        if ((uint32_t)i < level)
+        {
+            if (i < 6u)       { GUI_SetColor(GUI_GREEN);  }
+            else if (i < 9u)  { GUI_SetColor(GUI_YELLOW); }
+            else              { GUI_SetColor(GUI_RED);    }
+        }
+        else
+        {
+            GUI_SetColor(GUI_BLACK);
+        }
+        GUI_FillRect(28 + i * 19, 154, 44 + i * 19, 166);
+    }
+
+    /* === 状态灯 + 实时加速度 === */
+    GUI_SetFont(&GUI_Font16_1);
+    GUI_ClearRect(24, 194, 216, 216);
+    if (g_mpu_ok != 0u)
+    {
+        GUI_SetColor(GUI_GREEN);
+        GUI_FillCircle(32, 204, 5);
+        GUI_DispStringAt("ONLINE", 44, 197);
+    }
+    else
+    {
+        GUI_SetColor(GUI_RED);
+        GUI_FillCircle(32, 204, 5);
+        GUI_DispStringAt("NO SENSOR", 44, 197);
+    }
+    GUI_SetColor(GUI_CYAN);
+    GUI_DispStringAt("ACC", 120, 197);
+    GUI_DispDecAt((int)(acc / 100u), 148, 197, 1);
+    GUI_DispStringAt(".", 156, 197);
+    GUI_DispDecAt((int)((acc % 100u) / 10u), 162, 197, 1);
+    GUI_DispDecAt((int)(acc % 10u), 170, 197, 1);
+    GUI_DispStringAt("g", 178, 197);
+}
+
+/* 画一屏：screen=0 温湿度，screen=1 个人信息，screen=2 步数 */
+/* 统一科技感页框：清屏 + 发光标题 + 霓虹双线 + 右上角页面指示点 + 主卡片四角亮角 */
+static void GUI_TechFrame(const char *title, GUI_COLOR accent, uint8_t page)
+{
+    uint8_t i;
+
+    GUI_SetBkColor(GUI_BLACK);
+    GUI_Clear();
+
+    /* 顶部横向扫描线装饰 */
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_DrawHLine(4, 8, 232);
+    GUI_DrawHLine(5, 8, 232);
+
+    /* 标题：暗色偏移做发光 + 主色 */
+    GUI_SetFont(&GUI_Font24B_1);
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_DispStringAt(title, 17, 15);
+    GUI_SetColor(accent);
+    GUI_DispStringAt(title, 16, 14);
+
+    /* 霓虹双线 */
+    GUI_SetColor(accent);
+    GUI_DrawHLine(46, 8, 232);
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_DrawHLine(47, 8, 232);
+
+    /* 右上角三个页面指示点：当前页高亮实心，其余空心 */
+    for (i = 0u; i < GUI_SCREEN_COUNT; i++)
+    {
+        if (i == page)
+        {
+            GUI_SetColor(accent);
+            GUI_FillRect(186 + i * 18, 17, 198 + i * 18, 29);
+        }
+        else
+        {
+            GUI_SetColor(GUI_DARKGRAY);
+            GUI_DrawRect(186 + i * 18, 17, 198 + i * 18, 29);
+        }
+    }
+
+    /* 主卡片：霓虹外框 + 暗内框 + 四角 L 形亮角 */
+    GUI_SetColor(accent);
+    GUI_DrawRect(12, 56, 228, 284);
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_DrawRect(14, 58, 226, 282);
+    GUI_SetColor(accent);
+    GUI_DrawHLine(56, 12, 36);   GUI_DrawVLine(12, 56, 78);
+    GUI_DrawHLine(56, 204, 228); GUI_DrawVLine(228, 56, 78);
+    GUI_DrawHLine(284, 12, 36);  GUI_DrawVLine(12, 262, 284);
+    GUI_DrawHLine(284, 204, 228); GUI_DrawVLine(228, 262, 284);
+
+    /* 底部状态栏 */
+    GUI_SetFont(&GUI_Font6x8);
+    GUI_SetColor(GUI_DARKGRAY);
+    GUI_DrawHLine(296, 8, 232);
+    GUI_SetColor(GUI_WHITE);
+    GUI_DispStringAt("TAP: NEXT PAGE", 12, 302);
+    GUI_SetColor(GUI_GRAY);
+    GUI_DispStringAt("K2:SOS  115200", 128, 302);
+}
+
+/* 画一屏：screen=0 温湿度，screen=1 个人信息，screen=2 步数 */
 static void GUI_DrawScreen(uint8_t screen)
 {
     DHT11_Data snapshot;
     uint8_t    valid;
     uint8_t    temp_dec;
     uint8_t    hum_dec;
-
-    GUI_SetBkColor(GUI_BLACK);
-    GUI_Clear();
-
-    /* 标题 */
-    GUI_SetFont(&GUI_Font24_1);
-    GUI_SetColor(GUI_CYAN);
-    if (screen == 0u)
-    {
-        GUI_DispStringAt("ENV MONITOR", 20, 16);
-    }
-    else
-    {
-        GUI_DispStringAt("MY PROFILE", 20, 16);
-    }
-
-    GUI_SetColor(GUI_WHITE);
-    GUI_DrawHLine(52, 10, 220);
+    uint32_t   temp_val;
+    uint32_t   hum_val;
 
     if (screen == 0u)
     {
-        GUI_SetFont(&GUI_Font16_1);
+        GUI_TechFrame("ENV MONITOR", GUI_CYAN, 0u);
 
         taskENTER_CRITICAL();
         valid = g_data_valid;
-        if (valid != 0u)
-        {
-            snapshot = g_latest;
-        }
+        if (valid != 0u) { snapshot = g_latest; }
         taskEXIT_CRITICAL();
 
-        GUI_SetColor(GUI_WHITE);
-        GUI_DispStringAt("TEMP :", 20, 80);
-        GUI_DispStringAt("HUMI :", 20, 140);
+        GUI_SetFont(&GUI_Font8x16);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("// TEMPERATURE", 24, 66);
 
         if (valid == 0u)
         {
+            GUI_SetFont(&GUI_Font16_1);
             GUI_SetColor(GUI_YELLOW);
-            GUI_DispStringAt("Waiting for sensor ...", 20, 210);
+            GUI_DispStringAt("Waiting for sensor ...", 24, 110);
         }
         else
         {
             temp_dec = snapshot.temp_dec & 0x7Fu;   /* bit7 是符号位 */
-            hum_dec  = snapshot.hum_dec;
+            temp_val = (uint32_t)snapshot.temp_int * 10u + temp_dec;  /* 0.1C */
 
+            /* 大号温度：暗红发光底 + 霓虹红 */
+            GUI_SetFont(&GUI_Font32B_1);
+            GUI_SetColor(0x400000u);
+            GUI_DispDecAt(snapshot.temp_int, 28, 82, 2);
+            GUI_DispStringAt(".", 66, 82);
             GUI_SetColor(GUI_RED);
-            GUI_DispDecAt(snapshot.temp_int, 100, 80, 2);
-            GUI_DispStringAt(".", 122, 80);
-            GUI_DispDecAt(temp_dec, 132, 80, 1);
-            GUI_DispStringAt(" C", 146, 80);
+            GUI_DispDecAt(snapshot.temp_int, 26, 80, 2);
+            GUI_DispStringAt(".", 64, 80);
+            GUI_DispDecAt(temp_dec, 76, 80, 1);
+            GUI_SetFont(&GUI_Font16B_1);
+            GUI_DispStringAt("C", 100, 90);
 
-            GUI_SetColor(GUI_GREEN);
-            GUI_DispDecAt(snapshot.hum_int, 100, 140, 2);
-            GUI_DispStringAt(".", 122, 140);
-            GUI_DispDecAt(hum_dec, 132, 140, 1);
-            GUI_DispStringAt(" %", 146, 140);
+            /* 温度仪表条 0~50C */
+            GUI_DrawBar(24, 122, 216, 138, temp_val, 500u, GUI_RED);
         }
+
+        GUI_SetFont(&GUI_Font8x16);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("// HUMIDITY", 24, 152);
+
+        if (valid != 0u)
+        {
+            hum_dec = snapshot.hum_dec;
+            hum_val = (uint32_t)snapshot.hum_int * 10u + hum_dec;     /* 0.1% */
+
+            GUI_SetFont(&GUI_Font32B_1);
+            GUI_SetColor(0x004040u);
+            GUI_DispDecAt(snapshot.hum_int, 28, 168, 2);
+            GUI_DispStringAt(".", 66, 168);
+            GUI_SetColor(GUI_CYAN);
+            GUI_DispDecAt(snapshot.hum_int, 26, 166, 2);
+            GUI_DispStringAt(".", 64, 166);
+            GUI_DispDecAt(hum_dec, 76, 166, 1);
+            GUI_SetFont(&GUI_Font16B_1);
+            GUI_DispStringAt("%", 100, 176);
+
+            /* 湿度仪表条 0~100% */
+            GUI_DrawBar(24, 208, 216, 224, hum_val, 1000u, GUI_CYAN);
+        }
+
+        /* 在线状态灯 */
+        GUI_SetFont(&GUI_Font6x8);
+        GUI_SetColor(valid != 0u ? GUI_GREEN : GUI_YELLOW);
+        GUI_FillCircle(28, 270, 4);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt(valid != 0u ? "DHT11 ONLINE" : "DHT11 WAITING", 38, 267);
+    }
+    else if (screen == 1u)
+    {
+        GUI_TechFrame("MY PROFILE", GUI_MAGENTA, 1u);
+
+        /* 几何头像框：外框 + 圆头 + 肩部弧线 */
+        GUI_SetColor(GUI_MAGENTA);
+        GUI_DrawRect(28, 70, 96, 138);
+        GUI_SetColor(GUI_DARKGRAY);
+        GUI_DrawRect(30, 72, 94, 136);
+        GUI_SetColor(GUI_MAGENTA);
+        GUI_FillCircle(62, 96, 13);               /* 头 */
+        GUI_DrawHLine(128, 40, 84);               /* 肩 */
+        GUI_DrawHLine(130, 36, 88);
+        GUI_DrawHLine(132, 34, 90);
+        GUI_DrawVLine(56, 109, 128);
+        GUI_DrawVLine(68, 109, 128);
+
+        /* 霓虹信息条 */
+        GUI_SetFont(&GUI_Font8x16);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("NAME", 112, 74);
+        GUI_SetColor(GUI_MAGENTA);
+        GUI_DispStringAt("SUI JINHUI", 112, 94);
+
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("CLASS", 112, 122);
+        GUI_SetColor(GUI_CYAN);
+        GUI_DispStringAt("24 YINGWU 2", 112, 142);
+
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("STUDENT ID", 24, 156);
+        GUI_SetFont(&GUI_Font20B_1);
+        GUI_SetColor(GUI_GREEN);
+        GUI_DispStringAt("249051191054", 24, 174);
+
+        /* 底部装饰条 */
+        GUI_SetColor(GUI_MAGENTA);
+        GUI_DrawHLine(214, 24, 216);
+        GUI_SetColor(GUI_DARKGRAY);
+        GUI_DrawHLine(215, 24, 216);
+        GUI_SetFont(&GUI_Font8x16);
+        GUI_SetColor(GUI_YELLOW);
+        GUI_DispStringAt("STUDENT INFORMATION SYSTEM", 26, 224);
+
+        GUI_SetFont(&GUI_Font6x8);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("// VERIFIED PROFILE //", 58, 262);
     }
     else
     {
-        GUI_SetFont(&GUI_Font16_1);
-        GUI_SetColor(GUI_WHITE);
-        GUI_DispStringAt("NAME  : SUI JINHUI",   18, 80);
-        GUI_DispStringAt("CLASS : 24 YINGWU 2",  18, 120);
-        GUI_DispStringAt("ID    : 249051191054", 18, 160);
-        GUI_SetColor(GUI_YELLOW);
-        GUI_DispStringAt("STUDENT INFORMATION",  18, 220);
-    }
+        GUI_TechFrame("STEP COUNTER", GUI_GREEN, 2u);
 
-    GUI_SetFont(&GUI_Font6x8);
-    GUI_SetColor(GUI_WHITE);
-    GUI_DispStringAt("TOUCH/K1: switch screen  K2: SOS  115200", 10, 300);
+        /* 栏目标签 */
+        GUI_SetFont(&GUI_Font8x16);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("// PEDOMETER", 24, 64);
+        GUI_DispStringAt("ACTIVITY", 24, 140);
+        GUI_DispStringAt("STATUS", 24, 184);
+
+        /* 数字区两侧装饰线 */
+        GUI_SetColor(GUI_DARKGRAY);
+        GUI_DrawVLine(24, 96, 130);
+        GUI_DrawVLine(216, 96, 130);
+
+        /* 动态区：大数字 / 强度条 / 状态灯 / 加速度 */
+        GUI_UpdateSteps();
+
+        GUI_SetFont(&GUI_Font6x8);
+        GUI_SetColor(GUI_GRAY);
+        GUI_DispStringAt("ONE SHAKE = ONE STEP", 62, 262);
+    }
 }
 
 static void Task_GUI(void *pvParameters)
@@ -1447,7 +2070,14 @@ static void Task_GUI(void *pvParameters)
     uint8_t         evt;
     uint8_t         screen = 0u;       /* 上电显示温湿度页面 */
     GUI_PID_STATE   touch_state;
-    uint8_t         last_pressed = 0u; /* 上次触摸状态，用于检测按下沿 */
+    uint8_t         last_pressed = 0u; /* 上次触摸状态，用于检测按下/松开沿 */
+    uint8_t         touching = 0u;     /* 正在触摸中 */
+    int             press_x = 0;       /* 按下时的起点坐标 */
+    int             press_y = 0;
+    int             cur_x = 0;         /* 按住期间最后有效坐标 */
+    int             cur_y = 0;
+    int             dx, dy;
+    uint8_t         tick = 0u;         /* 步数页周期刷新计数 */
 
     (void)pvParameters;
 
@@ -1468,20 +2098,58 @@ static void Task_GUI(void *pvParameters)
             if (evt == GUI_EVT_SWITCH)
             {
                 screen = (uint8_t)((screen + 1u) % GUI_SCREEN_COUNT);
+                GUI_DrawScreen(screen);
             }
-            /* 收到切换事件或新采样数据都重画当前页 */
-            GUI_DrawScreen(screen);
+            else if (evt == GUI_EVT_DATA)
+            {
+                if (screen == 0u) { GUI_DrawScreen(screen); }  /* 只有温湿度页需刷新 */
+            }
+            else if (evt == GUI_EVT_STEP)
+            {
+                if (screen == 2u) { GUI_UpdateSteps(); }       /* 只刷数字，不整屏重画 */
+            }
         }
 
         /* 周期喂触摸扫描（emWin 要求 10~20ms 调用一次） */
         GUI_TOUCH_Exec();
 
-        /* 检测"按下"上升沿：点一下切一屏，长按不重复切 */
-        GUI_TOUCH_GetState(&touch_state);
-        if ((touch_state.Pressed != 0u) && (last_pressed == 0u))
+        /* 步数页每 200ms 刷新一次实时加速度/在线状态（诊断用） */
+        tick++;
+        if ((tick >= 20u) && (screen == 2u))
         {
-            screen = (uint8_t)((screen + 1u) % GUI_SCREEN_COUNT);
-            GUI_DrawScreen(screen);
+            tick = 0u;
+            GUI_UpdateSteps();
+        }
+
+        /* 点击（tap）检测：按下只记起点，松开时位移小才算"点"——滑动不切屏 */
+        GUI_TOUCH_GetState(&touch_state);
+        if (touch_state.Pressed != 0u)
+        {
+            if (last_pressed == 0u)
+            {
+                /* 按下沿：只记起点坐标，不动作 */
+                touching = 1u;
+                press_x  = touch_state.x;
+                press_y  = touch_state.y;
+            }
+            /* 按住期间持续跟踪最后有效坐标（松开那拍的坐标不一定可靠） */
+            cur_x = touch_state.x;
+            cur_y = touch_state.y;
+        }
+        else if ((last_pressed != 0u) && (touching != 0u))
+        {
+            /* 松开沿：位移小于 15px 判定为"点击"（手指没滑动），屏幕任意位置有效 */
+            touching = 0u;
+            dx = cur_x - press_x;
+            dy = cur_y - press_y;
+            if (dx < 0) { dx = -dx; }
+            if (dy < 0) { dy = -dy; }
+
+            if ((dx <= 15) && (dy <= 15))
+            {
+                screen = (uint8_t)((screen + 1u) % GUI_SCREEN_COUNT);  /* 三页依次循环 */
+                GUI_DrawScreen(screen);
+            }
         }
         last_pressed = touch_state.Pressed;
     }
@@ -1593,21 +2261,23 @@ int main(void)
         }
     }
 
-    /* 创建六个任务（原五个功能 + 屏幕显示） */
+    /* 创建七个任务（五个功能 + 屏幕 + 计步） */
     xTaskCreate(Task_LED,    "LED",    STACK_LED,    NULL, PRIO_LED,    NULL);
     xTaskCreate(Task_BEEP,   "BEEP",   STACK_BEEP,   NULL, PRIO_BEEP,   NULL);
     xTaskCreate(Task_KEY,    "KEY",    STACK_KEY,    NULL, PRIO_KEY,    NULL);
     xTaskCreate(Task_UART,   "UART",   STACK_UART,   NULL, PRIO_UART,   NULL);
     xTaskCreate(Task_SENSOR, "SENSOR", STACK_SENSOR, NULL, PRIO_SENSOR, NULL);
     xTaskCreate(Task_GUI,    "GUI",    STACK_GUI,    NULL, PRIO_GUI,    NULL);
+    xTaskCreate(Task_PEDO,   "PEDO",   STACK_PEDO,   NULL, PRIO_PEDO,   NULL);
 
     /* 启动横幅（此时调度器未启动，直接发送即可） */
     USART1_Puts("\r\n========================================\r\n");
     USART1_Puts("  FreeRTOS v9.0.0  5-Functions + STemWin LCD\r\n");
     USART1_Puts("  UART: USART1 115200-8-N-1 (PA9/PA10)\r\n");
     USART1_Puts("  LED : PB5/PB0/PB1   BEEP: PA8\r\n");
-    USART1_Puts("  K1 / TOUCH: switch screen   K2: SOS toggle\r\n");
+    USART1_Puts("  K1: cycle pages  TOUCH: tap anywhere  K2: SOS\r\n");
     USART1_Puts("  LCD : ILI9341 240x320    DHT11: PE6\r\n");
+    USART1_Puts("  MPU6050 step counter: PB6/PB7 (SW-I2C)\r\n");
     USART1_Puts("  send 'h' for help\r\n");
     USART1_Puts("========================================\r\n");
 
