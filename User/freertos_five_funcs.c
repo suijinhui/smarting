@@ -124,6 +124,37 @@
 #define ILI9341_XSIZE           240u    /* 竖屏 */
 #define ILI9341_YSIZE           320u
 
+/*-------------------- XPT2046 电阻触摸屏（模拟 SPI）--------------------*/
+/* 野火指南者：DCLK=PE0 / CS=PD13 / DIN(MOSI)=PE2 / DOUT(MISO)=PE3 / PENIRQ=PE4 */
+#define TP_CLK_PORT             GPIOE
+#define TP_CLK_PIN              GPIO_Pin_0
+#define TP_MOSI_PORT            GPIOE
+#define TP_MOSI_PIN             GPIO_Pin_2
+#define TP_MISO_PORT            GPIOE
+#define TP_MISO_PIN             GPIO_Pin_3
+#define TP_CS_PORT              GPIOD
+#define TP_CS_PIN               GPIO_Pin_13
+#define TP_IRQ_PORT             GPIOE
+#define TP_IRQ_PIN              GPIO_Pin_4
+
+#define TP_CLK_HIGH()           GPIO_SetBits(TP_CLK_PORT, TP_CLK_PIN)
+#define TP_CLK_LOW()            GPIO_ResetBits(TP_CLK_PORT, TP_CLK_PIN)
+#define TP_MOSI_HIGH()          GPIO_SetBits(TP_MOSI_PORT, TP_MOSI_PIN)
+#define TP_MOSI_LOW()           GPIO_ResetBits(TP_MOSI_PORT, TP_MOSI_PIN)
+#define TP_MISO_READ()          GPIO_ReadInputDataBit(TP_MISO_PORT, TP_MISO_PIN)
+#define TP_CS_SELECT()          GPIO_ResetBits(TP_CS_PORT, TP_CS_PIN)   /* CS 低有效 */
+#define TP_CS_DESELECT()        GPIO_SetBits(TP_CS_PORT, TP_CS_PIN)
+#define TP_PEN_PRESSED()        (GPIO_ReadInputDataBit(TP_IRQ_PORT, TP_IRQ_PIN) == Bit_RESET)
+
+#define TP_CH_X                 0x90u   /* 读 X 坐标：驱动 Y+ */
+#define TP_CH_Y                 0xD0u   /* 读 Y 坐标：驱动 X+ */
+
+/* 默认校准：ADC 原始值范围 -> 屏幕像素（野火指南者电阻屏经验值，点击切屏足够） */
+#define TP_ADC_X_MIN            190u
+#define TP_ADC_X_MAX            3860u
+#define TP_ADC_Y_MIN            140u
+#define TP_ADC_Y_MAX            3900u
+
 /*============================================================================*/
 /*                                应用参数                                    */
 /*============================================================================*/
@@ -902,6 +933,131 @@ int LCD_X_DisplayDriver(unsigned LayerIndex, unsigned Cmd, void *pData)
 }
 
 /*============================================================================*/
+/*                    XPT2046 触摸屏驱动（模拟 SPI）                           */
+/*============================================================================*/
+
+/* 模拟 SPI 初始化：CLK/MOSI/CS 推挽输出，MISO/PENIRQ 上拉输入 */
+static void TP_SPI_Init(void)
+{
+    GPIO_InitTypeDef gpio;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE | RCC_APB2Periph_GPIOD, ENABLE);
+
+    gpio.GPIO_Mode  = GPIO_Mode_Out_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    gpio.GPIO_Pin   = TP_CLK_PIN | TP_MOSI_PIN;
+    GPIO_Init(TP_CLK_PORT, &gpio);
+
+    gpio.GPIO_Pin   = TP_CS_PIN;
+    GPIO_Init(TP_CS_PORT, &gpio);
+
+    gpio.GPIO_Mode  = GPIO_Mode_IPU;
+    gpio.GPIO_Pin   = TP_MISO_PIN;
+    GPIO_Init(TP_MISO_PORT, &gpio);
+
+    gpio.GPIO_Pin   = TP_IRQ_PIN;
+    GPIO_Init(TP_IRQ_PORT, &gpio);
+
+    TP_CS_DESELECT();
+    TP_CLK_LOW();
+}
+
+/* 读某个通道的 12 位 ADC 值（XPT2046 时序：DIN 上升沿锁存，DOUT 下降沿移出）
+ * 完整周期 = 8 位命令 + 1 个 BUSY 空时钟 + 12 位数据 + 3 位补时钟 */
+static uint16_t TP_ReadAdc(uint8_t channel)
+{
+    uint16_t value = 0u;
+    uint8_t  i;
+
+    TP_CS_SELECT();
+    Delay_Us(2u);
+
+    /* 8 位通道命令：上升沿锁存 DIN */
+    for (i = 0u; i < 8u; i++)
+    {
+        if ((channel & 0x80u) != 0u) { TP_MOSI_HIGH(); }
+        else                         { TP_MOSI_LOW();  }
+        channel <<= 1;
+        TP_CLK_LOW();  Delay_Us(2u);
+        TP_CLK_HIGH(); Delay_Us(2u);
+    }
+
+    /* 1 个 BUSY 空时钟 */
+    TP_CLK_LOW();  Delay_Us(2u);
+    TP_CLK_HIGH(); Delay_Us(2u);
+
+    /* 12 位数据：下降沿后读 MISO */
+    for (i = 0u; i < 12u; i++)
+    {
+        TP_CLK_LOW();
+        Delay_Us(2u);
+        value <<= 1;
+        if (TP_MISO_READ() != Bit_RESET) { value |= 0x01u; }
+        TP_CLK_HIGH();
+        Delay_Us(2u);
+    }
+
+    /* 补 3 个时钟凑够 24 个周期 */
+    for (i = 0u; i < 3u; i++)
+    {
+        TP_CLK_LOW();  Delay_Us(2u);
+        TP_CLK_HIGH(); Delay_Us(2u);
+    }
+
+    TP_CS_DESELECT();
+    return (value & 0x0FFFu);
+}
+
+/* 中值滤波：连采 5 次去极值取中间，抑制电阻屏抖动 */
+static uint16_t TP_ReadAdc_Filtered(uint8_t channel)
+{
+    uint16_t buf[5];
+    uint16_t tmp;
+    uint8_t  i, j;
+
+    for (i = 0u; i < 5u; i++)
+    {
+        buf[i] = TP_ReadAdc(channel);
+    }
+    for (i = 0u; i < 5u; i++)
+    {
+        for (j = i + 1u; j < 5u; j++)
+        {
+            if (buf[i] > buf[j])
+            {
+                tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp;
+            }
+        }
+    }
+    return buf[2];
+}
+
+/*-------------------- STemWin 触摸底层接口（库回调）--------------------*/
+/* 野火例程里 MeasureX 取 Y 通道、MeasureY 取 X 通道，配合屏幕方向交叉 */
+
+void GUI_TOUCH_X_ActivateX(void) { }
+void GUI_TOUCH_X_ActivateY(void) { }
+
+/* emWin 约定：未触摸时返回 0（PENIRQ 高），库据此判定松开 */
+int GUI_TOUCH_X_MeasureX(void)
+{
+    if (TP_PEN_PRESSED())
+    {
+        return (int)TP_ReadAdc_Filtered(TP_CH_Y);
+    }
+    return 0;
+}
+
+int GUI_TOUCH_X_MeasureY(void)
+{
+    if (TP_PEN_PRESSED())
+    {
+        return (int)TP_ReadAdc_Filtered(TP_CH_X);
+    }
+    return 0;
+}
+
+/*============================================================================*/
 /*                        功能1：七色闪烁状态（Task_LED）                      */
 /*============================================================================*/
 
@@ -1283,22 +1439,31 @@ static void GUI_DrawScreen(uint8_t screen)
 
     GUI_SetFont(&GUI_Font6x8);
     GUI_SetColor(GUI_WHITE);
-    GUI_DispStringAt("K1: switch screen   K2: SOS   UART 115200", 10, 300);
+    GUI_DispStringAt("TOUCH/K1: switch screen  K2: SOS  115200", 10, 300);
 }
 
 static void Task_GUI(void *pvParameters)
 {
-    uint8_t evt;
-    uint8_t screen = 0u;    /* 上电显示温湿度页面 */
+    uint8_t         evt;
+    uint8_t         screen = 0u;       /* 上电显示温湿度页面 */
+    GUI_PID_STATE   touch_state;
+    uint8_t         last_pressed = 0u; /* 上次触摸状态，用于检测按下沿 */
 
     (void)pvParameters;
 
+    TP_SPI_Init();          /* 初始化 XPT2046 模拟 SPI 引脚 */
     GUI_Init();             /* 内部调用 LCD_X_DisplayDriver -> ILI9341_Init() */
+
+    /* 默认校准：把触摸 ADC 物理值线性映射到屏幕像素（无需上电手点校准） */
+    GUI_TOUCH_Calibrate(GUI_COORD_X, 0, ILI9341_XSIZE - 1, TP_ADC_X_MIN, TP_ADC_X_MAX);
+    GUI_TOUCH_Calibrate(GUI_COORD_Y, 0, ILI9341_YSIZE - 1, TP_ADC_Y_MIN, TP_ADC_Y_MAX);
+
     GUI_DrawScreen(screen);
 
     for (;;)
     {
-        if (xQueueReceive(qGuiEvt, &evt, portMAX_DELAY) == pdTRUE)
+        /* 10ms 超时：既能收队列事件，又能周期性扫描触摸 */
+        if (xQueueReceive(qGuiEvt, &evt, pdMS_TO_TICKS(10u)) == pdTRUE)
         {
             if (evt == GUI_EVT_SWITCH)
             {
@@ -1307,6 +1472,18 @@ static void Task_GUI(void *pvParameters)
             /* 收到切换事件或新采样数据都重画当前页 */
             GUI_DrawScreen(screen);
         }
+
+        /* 周期喂触摸扫描（emWin 要求 10~20ms 调用一次） */
+        GUI_TOUCH_Exec();
+
+        /* 检测"按下"上升沿：点一下切一屏，长按不重复切 */
+        GUI_TOUCH_GetState(&touch_state);
+        if ((touch_state.Pressed != 0u) && (last_pressed == 0u))
+        {
+            screen = (uint8_t)((screen + 1u) % GUI_SCREEN_COUNT);
+            GUI_DrawScreen(screen);
+        }
+        last_pressed = touch_state.Pressed;
     }
 }
 
@@ -1429,7 +1606,7 @@ int main(void)
     USART1_Puts("  FreeRTOS v9.0.0  5-Functions + STemWin LCD\r\n");
     USART1_Puts("  UART: USART1 115200-8-N-1 (PA9/PA10)\r\n");
     USART1_Puts("  LED : PB5/PB0/PB1   BEEP: PA8\r\n");
-    USART1_Puts("  K1  : switch screen      K2: SOS toggle\r\n");
+    USART1_Puts("  K1 / TOUCH: switch screen   K2: SOS toggle\r\n");
     USART1_Puts("  LCD : ILI9341 240x320    DHT11: PE6\r\n");
     USART1_Puts("  send 'h' for help\r\n");
     USART1_Puts("========================================\r\n");
